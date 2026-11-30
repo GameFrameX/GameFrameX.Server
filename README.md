@@ -106,7 +106,7 @@ docker compose up -d mongodb
 
 Then build and run the launcher from the output directory:
 
-> **NuGet source note (pre-release)**: the GameFrameX 2.0 packages are not yet published on nuget.org. The root `nuget.config` therefore adds a `GameFrameX-Internal` source pointing at the sibling directory `../LocalPackages` (internal verification feed). A plain clone without that feed fails to restore with `NU1301` — either put the GameFrameX 2.0.0 packages into a sibling `LocalPackages` folder, or repoint that source to your own feed. Publication to nuget.org is tracked in the framework repo backlog.
+> Restore downloads the public GameFrameX `2.0.0-preview.2` packages from nuget.org.
 
 ```bash
 git clone https://github.com/GameFrameX/Server_main.git

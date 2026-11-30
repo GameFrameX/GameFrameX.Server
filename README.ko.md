@@ -108,7 +108,7 @@ docker compose up -d mongodb
 
 그 다음 빌드하고 출력 디렉터리에서 Launcher를 실행합니다.
 
-> **NuGet 소스 안내(공개 전)**: GameFrameX 2.0 패키지는 아직 nuget.org에 게시되지 않았습니다. 따라서 루트의 `nuget.config`는 `GameFrameX-Internal` 소스를 같은 계층 디렉터리 `../LocalPackages`(내부 검증 피드)로 지정합니다. 이 피드가 없는 일반 클론은 복원이 `NU1301`로 실패합니다 — GameFrameX 2.0.0 패키지를 같은 계층의 `LocalPackages` 폴더에 넣거나 해당 소스를 자체 피드로 변경하세요. nuget.org 게시는 프레임워크 저장소 백로그에서 추적합니다.
+> 종속성을 복원하면 nuget.org에서 공개된 GameFrameX `2.0.0-preview.2` 패키지를 다운로드합니다.
 
 ```bash
 git clone https://github.com/GameFrameX/Server_main.git

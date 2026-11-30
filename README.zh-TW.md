@@ -108,7 +108,7 @@ docker compose up -d mongodb
 
 再編譯並從輸出目錄啟動 Launcher：
 
-> **NuGet 來源說明（公開發布前）**：GameFrameX 2.0 套件尚未發布到 nuget.org。根目錄 `nuget.config` 因此配置了 `GameFrameX-Internal` 來源，指向同層目錄 `../LocalPackages`（內部驗證 feed）。缺少該 feed 的普通克隆還原會以 `NU1301` 失敗——請將 GameFrameX 2.0.0 套件放入同層 `LocalPackages` 目錄，或把該來源改指向你自己的 feed。nuget.org 發布事宜由框架倉 backlog 跟蹤。
+> 還原相依套件時會從 nuget.org 下載公開的 GameFrameX `2.0.0-preview.2` 套件。
 
 ```bash
 git clone https://github.com/GameFrameX/Server_main.git

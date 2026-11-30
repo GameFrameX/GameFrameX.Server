@@ -108,7 +108,7 @@ docker compose up -d mongodb
 
 その後、ビルドして出力ディレクトリから Launcher を起動します。
 
-> **NuGet ソースに関する注記（公開前）**：GameFrameX 2.0 パッケージはまだ nuget.org に公開されていません。そのためルートの `nuget.config` は `GameFrameX-Internal` ソースを同階層ディレクトリ `../LocalPackages`（内部検証フィード）に向けています。このフィードがない通常のクローンではリストアが `NU1301` で失敗します——GameFrameX 2.0.0 パッケージを同階層の `LocalPackages` フォルダーに置くか、このソースを独自のフィードに差し替えてください。nuget.org への公開はフレームリポジトリのバックログで追跡されています。
+> 依存関係を復元すると、nuget.org から公開済みの GameFrameX `2.0.0-preview.2` パッケージがダウンロードされます。
 
 ```bash
 git clone https://github.com/GameFrameX/Server_main.git
