@@ -32,12 +32,12 @@ using GameFrameX.Apps.Common.EventData;
 using GameFrameX.Core.Session;
 using GameFrameX.Apps.Player.Bag.Entity;
 using GameFrameX.Hotfix.Logic.Player.Bag;
-using GameFrameX.Network.RemoteMessaging.Unified;
+
 using GameFrameX.Foundation.Localization.Core;
 
 namespace GameFrameX.Hotfix.Logic.Http.Bag;
 
-public sealed class ReqPlayerSendItemRequest : HttpMessageRequestBase
+public sealed class ReqPlayerSendItemRequest : IHttpMessageRequest
 {
     [Required]
     [Description("玩家ID")]

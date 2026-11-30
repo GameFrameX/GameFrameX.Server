@@ -32,12 +32,12 @@ using GameFrameX.Apps.Common.EventData;
 using GameFrameX.Core.Session;
 using GameFrameX.Apps.Player.Bag.Entity;
 using GameFrameX.Hotfix.Logic.Player.Bag;
-using GameFrameX.Network.RemoteMessaging.Unified;
+
 using GameFrameX.Foundation.Localization.Core;
 
 namespace GameFrameX.Hotfix.Logic.Http.Bag;
 
-public sealed class ReqPlayerSendItemResponse : HttpMessageResponseBase
+public sealed class ReqPlayerSendItemResponse : IHttpMessageResponse
 {
     [Description("成功的道具列表")] public Dictionary<int, long> Items { get; set; } = new Dictionary<int, long>();
 }

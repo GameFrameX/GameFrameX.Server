@@ -21,7 +21,7 @@ namespace GameFrameX.Hotfix.Logic.Http;
 /// 热更新
 /// http://localhost:20001/game/api/Reload?version=1.0.0
 /// </summary>
-[HttpMessageMapping(typeof(ReloadHttpHandler))]
+[HttpMessageMapping]
 [Description("热更新")]
 public sealed class ReloadHttpHandler : BaseHttpHandler
 {

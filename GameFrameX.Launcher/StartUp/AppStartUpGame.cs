@@ -1,10 +1,38 @@
+// ==========================================================================================
+//   GameFrameX 组织及其衍生项目的版权、商标、专利及其他相关权利
+//   GameFrameX organization and its derivative projects' copyrights, trademarks, patents, and related rights
+//   均受中华人民共和国及相关国际法律法规保护。
+//   are protected by the laws of the People's Republic of China and relevant international regulations.
+//   使用本项目须严格遵守相应法律法规及开源许可证之规定。
+//   Usage of this project must strictly comply with applicable laws, regulations, and open-source licenses.
+//   本项目采用 Apache License 2.0 单协议分发，
+//   This project is licensed solely under the Apache License 2.0,
+//   完整许可证文本请参见源代码根目录下的 LICENSE 文件。
+//   please refer to the LICENSE file in the root directory of the source code for the full license text.
+//   禁止利用本项目实施任何危害国家安全、破坏社会秩序、
+//   It is prohibited to use this project to engage in any activities that endanger national security, disrupt social order,
+//   侵犯他人合法权益等法律法规所禁止的行为！
+//   or infringe upon the legitimate rights and interests of others, as prohibited by laws and regulations!
+//   因基于本项目二次开发所产生的一切法律纠纷与责任，
+//   Any legal disputes and liabilities arising from secondary development based on this project
+//   本项目组织与贡献者概不承担。
+//   shall be borne solely by the developer; the project organization and contributors assume no responsibility.
+//   GitHub 仓库：https://github.com/GameFrameX
+//   GitHub Repository: https://github.com/GameFrameX
+//   Gitee  仓库：https://gitee.com/GameFrameX
+//   Gitee Repository:  https://gitee.com/GameFrameX
+//   CNB  仓库：https://cnb.cool/GameFrameX
+//   CNB Repository:  https://cnb.cool/GameFrameX
+//   官方文档：https://gameframex.doc.alianblank.com/
+//   Official Documentation: https://gameframex.doc.alianblank.com/
+//  ==========================================================================================
+
+
 using System.Reflection;
 using GameFrameX.Core.Events;
 using GameFrameX.Core.Session;
 using GameFrameX.Foundation.Localization.Core;
-using GameFrameX.Foundation.Utility;
 using GameFrameX.Network.Abstractions;
-using GameFrameX.Utility.Runtime;
 
 namespace GameFrameX.Launcher.StartUp;
 
@@ -12,18 +40,19 @@ namespace GameFrameX.Launcher.StartUp;
 /// 游戏服务器
 /// </summary>
 /// <remarks>
-/// 组合根边界：本类所在启动模板序列（<see cref="AppStartUpGameServerBase"/>
-/// 模板钩子 + 各 Role 差异覆写）负责基础设施装配——网络监听、GameDb 数据库、发现层、热更模块装载与退出编排；
-/// 平台业务域服务（好友 / 资产 / 对局等）的组合经统一组合根（<see cref="GameFrameX.Launcher.Composition.RuntimeCompositionRoot"/>
-/// → <c>CapabilityComposition.Compose</c> 单入口）承载：旧栈固定序列包装为早晚宿主模块与能力模块进入同一运行时
-///（"Online" 配置段声明启用 Role）。两层边界经好友查询桥实证：Hotfix 协议面薄适配器经 Online 契约面
+/// 组合根边界：启动模板（<see cref="AppStartUpGameServerBase"/> 直排固定启停序列 + 各 Role 差异覆写）
+/// 负责基础设施装配——网络监听、GameDb 数据库、热更模块装载与退出编排；平台业务域服务
+///（好友 / 资产 / 对局等）的组合经统一组合根（<see cref="GameFrameX.Launcher.Composition.RuntimeCompositionRoot"/>
+/// → <c>CapabilityComposition.Compose</c> 单入口）承载（"Online" 配置段声明启用 Role）。
+/// 两层边界经好友查询桥实证：Hotfix 协议面薄适配器经 Online 契约面
 /// 进程内消费平台服务，不经本地注册表绕行。
-/// Composition-root boundary: the startup template assembles the role differences through hooks while
-/// since the dual-assembly convergence the composition of the legacy fixed sequence (wrapped as the
-/// early/late host modules) and the platform domain services (friends, assets, matches, ...) both ride
-/// the single composition root (<see cref="GameFrameX.Launcher.Composition.RuntimeCompositionRoot"/> →
-/// <c>CapabilityComposition.Compose</c>, enabled roles declared in the "Online" configuration section)
-/// into one runtime. The two-layer boundary is proven by the friend-query bridge: the Hotfix protocol
+/// Composition-root boundary: the startup template (<see cref="AppStartUpGameServerBase"/> inlining the
+/// fixed start/stop sequence plus per-role hook overrides) assembles the infrastructure — network
+/// listeners, GameDb databases, hotfix module loading and exit orchestration; the platform domain
+/// services (friends, assets, matches, ...) are composed through the single composition root
+/// (<see cref="GameFrameX.Launcher.Composition.RuntimeCompositionRoot"/> →
+/// <c>CapabilityComposition.Compose</c>, enabled roles declared in the "Online" configuration section).
+/// The two-layer boundary is proven by the friend-query bridge: the Hotfix protocol
 /// thin adapter consumes the platform services in-process through the Online contract face, never
 /// through the local registry.
 /// </remarks>
@@ -31,27 +60,6 @@ namespace GameFrameX.Launcher.StartUp;
 [StartUpTag(GameServerConst.Game.Name, 100)]
 internal sealed class AppStartUpGame : AppStartUpGameServerBase
 {
-    /// <summary>
-    /// Game 型退出清理（两段逆序编排）：宿主停机（护栏内含能力族停止：
-    /// 停 admin → 停调度 → 逆序 Deactivate → 自动撤桥）→ 热更模块业务清理。
-    /// </summary>
-    /// <remarks>
-    /// Game-shape exit cleanup (two reverse phases): the host stop (with the capability-family stop
-    /// inside the guard: admin → scheduler → reverse Deactivate → automatic bridge retraction), then
-    /// the hotfix module's business cleanup. C284 起监听所有权归宿主；C294 起 Online 编排并入
-    /// 模板序列（<see cref="AppStartUpGameServerBase.ComposeCapabilitiesAsync"/>），本覆写只保留热更收尾。
-    /// Since C284 listener ownership stays with the host; since C294 the Online orchestration lives in
-    /// the template sequence, and this override only keeps the hotfix tail cleanup.
-    /// </remarks>
-    /// <param name="exitMessage">退出原因（可能为 null——启动失败路径未获得退出消息）/ The exit reason (may be null on the startup-failure path)</param>
-    /// <returns>表示 hook 操作的异步任务 / A task representing the hook operation</returns>
-    protected override async Task ShutdownAsync(string exitMessage)
-    {
-        await StopAsync(exitMessage ?? "");
-        await GameFrameX.Core.Hotfix.HotfixRuntime.ProcessDefault.StopAsync(exitMessage);
-    }
-
-
     /// <summary>
     /// 创建 Game 服务器的 KCP 会话首消息鉴权配置：放行登录流程消息，以角色登录为鉴权完成信号。
     /// </summary>
@@ -152,7 +160,7 @@ internal sealed class AppStartUpGame : AppStartUpGameServerBase
         // Localization: Hotfix.StartUp.ClientDisconnected - 客户端断开连接 - 会话ID: {0}, 断开原因: {1}
         LogHelper.Info(LocalizationService.GetString(Localization.Keys.Hotfix.StartUpModule.ClientDisconnected, appSession.SessionId, disconnectEventArgs.Reason));
         var session = PlayerSessionManager.Instance.Remove(appSession.SessionId);
-        if (session != null && session.PlayerId > 0)
+        if (session != null && session.PlayerId > 0 && PlayerSessionManager.Instance.GetByPlayerId(session.PlayerId) == null)
         {
             // 房间断线标记 + 会话恢复通知（C204 两层协同）经事件桥接由热更侧监听器承接
             EventDispatcher.Dispatch(0, new PlayerDisconnectedEventArgs(session.PlayerId, appSession.SessionId));

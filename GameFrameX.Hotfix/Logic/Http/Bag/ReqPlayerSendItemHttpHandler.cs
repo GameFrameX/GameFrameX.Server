@@ -2,7 +2,7 @@ using GameFrameX.Apps.Common.EventData;
 using GameFrameX.Core.Session;
 using GameFrameX.Apps.Player.Bag.Entity;
 using GameFrameX.Hotfix.Logic.Player.Bag;
-using GameFrameX.Network.RemoteMessaging.Unified;
+
 using GameFrameX.Foundation.Localization.Core;
 
 namespace GameFrameX.Hotfix.Logic.Http.Bag;
@@ -10,7 +10,7 @@ namespace GameFrameX.Hotfix.Logic.Http.Bag;
 /// <summary>
 /// 请求给玩家发送道具
 /// </summary>
-[HttpMessageMapping(typeof(ReqPlayerSendItemHttpHandler), typeof(ReqPlayerSendItemRequest), typeof(ReqPlayerSendItemResponse))]
+[HttpMessageMapping(typeof(ReqPlayerSendItemRequest), typeof(ReqPlayerSendItemResponse))]
 [RequireHttpSignature]
 [Description("请求给玩家发送道具")]
 public sealed class ReqPlayerSendItemHttpHandler : BaseHttpHandler
@@ -90,13 +90,11 @@ public sealed class ReqPlayerSendItemHttpHandler : BaseHttpHandler
             };
         }
 
-        var notifyOptions = PlayerSendOptions.Notification();
-        notifyOptions.OfflineStrategy = PlayerOfflineStrategy.Discard;
-        var notifyResult = await UnifiedMessageSenderHolder.Sender.SendToPlayerAsync(
+        var notifyResult = await new LocalPlayerMessageSender(PlayerSessionManager.Instance).SendAsync(
             playerId,
             notifyBagInfoChanged,
-            notifyOptions);
-        if (!notifyResult.IsSuccess && notifyResult.Status != PlayerDeliverStatus.Offline)
+            CancellationToken.None);
+        if (!notifyResult.IsSuccess && notifyResult.Status != PlayerSendStatus.Offline)
         {
             // Localization: Hotfix.Bag.OfflineNotifySendFailed - ReqPlayerSendItemHttpHandler 离线通知发送失败, playerId: {0}, status: {1}, error: {2}, traceId: {3}
             LogHelper.Warning(
@@ -104,7 +102,7 @@ public sealed class ReqPlayerSendItemHttpHandler : BaseHttpHandler
                     playerId,
                     notifyResult.Status,
                     notifyResult.ErrorMessage,
-                    notifyResult.TraceId));
+                    System.Diagnostics.Activity.Current?.TraceId.ToString() ?? string.Empty));
         }
     }
 }

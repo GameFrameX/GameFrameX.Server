@@ -28,528 +28,312 @@
 //  ==========================================================================================
 
 
-using GameFrameX.Apps;
 using GameFrameX.Apps.Common.EventData;
-using GameFrameX.Core.Hotfix;
+using GameFrameX.Core.Timer;
 using GameFrameX.DataBase.Abstractions;
-using GameFrameX.Discovery;
 using GameFrameX.Foundation.Localization.Core;
-using GameFrameX.Foundation.Logger;
 using GameFrameX.Foundation.Utility;
 using GameFrameX.Launcher.Composition;
-using GameFrameX.Localization;
 using GameFrameX.Network.Abstractions;
-using GameFrameX.Network.HTTP;
 using GameFrameX.Network.Message;
-using GameFrameX.Utility.Setting;
 
 namespace GameFrameX.Launcher.StartUp;
 
 /// <summary>
-/// 游戏服务器启动模板：固化「启动日志 → Role 预备 → ActorLimit → 统一组合启动」共享启动序列与退出兜底；
-/// 旧栈固定装配步骤（DB 初始化 → 发现层激活 → 组件注册 → 热更装载 → 网络监听 → ServiceOnline → 就绪屏障 →
-/// 心跳 Active）与能力族激活统一经组合根（<see cref="RuntimeCompositionRoot"/> → CapabilityComposition）
-/// 装配为早晚宿主模块 + 能力模块的同一运行时，由机制拓扑序定序（等价旧序列「热更 → 能力 → 监听」）；
-/// 停机所有权统一到 <c>CapabilityRuntime.StopAsync</c>（晚段模块停用 = ServiceOffline + 网络停机与退出令牌置位，
-/// 随后能力族逆序停用）。差异点全部经 hook 下放（<see cref="PrepareAsync"/> / <see cref="OnStartupCompletedAsync"/> /
-/// <see cref="OnStoppingAsync(string)"/> / <see cref="ShutdownAsync(string)"/>）。
+/// 单进程应用宿主，持有监听、业务装配和完整停止任务。
+/// <para>
+/// 固定启停序列由本模板直排：启动 = 业务库 → 组件注册 → 热更装载 → 能力组合 → 监听开放 →
+/// ServiceOnline 分发 → 启动就绪屏障；停机 = admin 运行时 → 网络停机 → ServiceOffline 分发 →
+/// 能力运行时 → 热更回存关库，严格逆序。
+/// </para>
 /// </summary>
-/// <remarks>
-/// The game-server startup template: freezes the shared startup sequence (start logging → role
-/// preparation → ActorLimit → the unified composition start) together with the exit catch-all; the
-/// legacy fixed assembly steps (database initialization → discovery activation → component registration
-/// → hotfix loading → network listening → ServiceOnline → the ready barrier → the Active heartbeat) and
-/// the capability-family activation are composed — through the composition root
-/// (<see cref="RuntimeCompositionRoot"/> → CapabilityComposition) — into one runtime of early/late host
-/// modules plus capability modules, ordered by the mechanism's topological order (equivalent to the
-/// legacy "hotfix → capability → listen" sequence); the stop ownership unifies on
-/// <c>CapabilityRuntime.StopAsync</c> (the late module's deactivation = ServiceOffline plus the network
-/// shutdown and exit-token settlement, followed by the capability family's reverse-order teardown).
-/// Every role difference rides hooks. 序列方法 sealed 是刻意选择：防止装配序列在派生类再分叉；自拟序列的
-/// 异形 Role（无库网关、自拟装配顺序）直承 <see cref="AppStartUpBase"/> 自行编排启动序列——护栏、缺省配置
-/// 收口与装配件届时按需重新抽取（机械操作，非单向门）。
-/// Sealing the sequence is deliberate — it prevents the assembly sequence from forking again in derived
-/// classes; free-form roles derive <see cref="AppStartUpBase"/> directly and orchestrate their own
-/// startup, re-extracting the guard, the funnel and the wiring parts on demand. 单进程多 Role
-///（--AllInOne / 复数 --ServerType）与多进程单 Role 两形态兼容：共享装配步骤幂等（控制库/业务库 Contains
-/// 守卫、发现层 Activate 一次性守卫、默认库 set-once、热更装载同路径幂等守卫），
-/// <see cref="AppStartUpBase.MarkStartUpReady"/> 屏障保持在各 Role 的全就绪之后（优先级链启动语义不变）；
-/// 能力族同族进程内单例（首个命中 Role 携带族模块组合，其余命中 Role 只装配宿主模块——族停止随组合者
-/// Role 的运行时停机，逆序停机下组合者最后停）。
-/// Compatible with both the single-process multi-role shape and the multi-process single-role shape:
-/// the shared wiring steps stay idempotent, the startup-ready barrier is still set only after each
-/// role is fully up, and the capability family composes once per process (the first named role carries
-/// the family modules; the family stops with the composer role's runtime, which stops last under the
-/// reverse-order shutdown).
-/// </remarks>
-internal abstract class AppStartUpGameServerBase : AppStartUpBase, ILegacyRuntimeHostOwner
+internal abstract class AppStartUpGameServerBase : AppStartUpBase
 {
-    /// <summary>
-    /// 进程级组合根协调器锚点（族互斥闸与组合者登记的进程共享载体；实例状态全部在协调器实例内，
-    /// 锚点仅是进程作用域引用——组合根唯一红线由 GFX 分析器在静态类层面固化）。
-    /// </summary>
-    /// <remarks>
-    /// The process-level composition-root coordinator anchor (the process-shared carrier of the family
-    /// gate and the composer registration; all mutable state lives on the coordinator instance — the
-    /// anchor is merely a process-scoped reference, and the single-composition-root red line is pinned
-    /// by the GFX analyzer at the static-class level).
-    /// </remarks>
-    private static readonly RuntimeCompositionRoot ProcessCompositionRoot = new RuntimeCompositionRoot();
-
-    /// <summary>
-    /// 本 Role 的组合产物（宿主实例字段——迁移自退役静态根的 <c>_runtime</c>；停机所有权所在）。
-    /// </summary>
+    private readonly RuntimeCompositionRoot _compositionRoot = new RuntimeCompositionRoot();
+    private readonly object _lifecycleLock = new object();
     private Capability.Hosting.Core.CapabilityRuntime _composedRuntime;
-
-    /// <summary>
-    /// 本次停机原因（停机护栏内置位；晚段模块停用序列经 <see cref="CurrentStopMessage"/> 回读）。
-    /// </summary>
+    private Task _startupTask;
+    private Task _stopTask;
+    private Task _runtimeStopTask;
+    private Task _networkStopTask;
     private string _stopMessage;
+    private int _offlinePublished;
 
     /// <summary>
-    /// 启动序列完成标志（就绪屏障放行时置位；未置位时的停机走启动失败补齐路径）。
+    /// 启动应用：等待已登记的启动序列屏障任务（未初始化直启形态在锁内兜底登记），随后阻塞等待应用退出令牌；
+    /// 任一步失败时记录致命日志并重抛，由 finally 的停机路径对已启动部分逆序尽力清理（清理失败逐项收集，不中断其余清理步骤）。
     /// </summary>
-    private volatile bool _startupSequenceCompleted;
-
-    /// <summary>
-    /// 启动游戏服务器（sealed 模板序列）：启动日志 → Role 预备 → ActorLimit → 统一组合启动
-    ///（早段宿主模块：控制库 → 发现层 → 业务库 → 组件注册 → 热更装载；能力模块：拓扑序激活；
-    /// 晚段宿主模块：网络监听 → KCP 发布 → ServiceOnline → 就绪屏障 → 心跳 Active）→
-    /// 运行至退出令牌；任何一步失败落入统一兜底（异常日志 + Fatal），随后退出清理 hook 收尾。
-    /// </summary>
-    /// <remarks>
-    /// Starts the game server (the sealed template sequence): start logging → role preparation →
-    /// ActorLimit → the unified composition start (the early host module: control database → discovery →
-    /// business database → component registration → hotfix load; the capability modules activate in
-    /// topological order; the late host module: network listening → kcp publish → ServiceOnline → the
-    /// ready barrier → the Active heartbeat) → run until the exit token; any failure falls into the
-    /// unified catch-all (exception log + Fatal) and the exit-cleanup hook closes the run.
-    /// </remarks>
-    /// <returns>表示异步启动操作的任务（运行至退出后完成）/ A task that completes after the run-until-exit cycle</returns>
     public sealed override async Task StartAsync()
     {
         string exitMessage = null;
         try
         {
-            LogHelper.Info(LocalizationService.GetString(Localization.Keys.Launcher.ServerStartBegin, Setting.ServerType));
-            await PrepareAsync();
+            // 屏障任务在初始化阶段已登记（见 Init）；此处兜底覆盖测试等未走 Init 的直启形态。
+            await RegisterStartupBarrierAsync();
 
-            LogHelper.Debug(LocalizationService.GetString(Localization.Keys.Launcher.ActorLimitConfigBegin));
-            // 规则改由配置驱动：一经配置即生效（生产可用），默认 None 行为与历史等价
-            if (!Enum.TryParse<ActorLimit.RuleType>(Setting.ActorLimitRule, true, out var actorLimitRule))
-            {
-                // Localization: Core.ActorLimit.UnsupportedRuleType - 不支持的rule类型:{0}
-                LogHelper.Error(LocalizationService.GetString(Localization.Keys.Core.ActorLimit.UnsupportedRuleType, Setting.ActorLimitRule));
-                actorLimitRule = ActorLimit.RuleType.None;
-            }
-
-            ActorLimit.Init(actorLimitRule);
-            LogHelper.Debug(LocalizationService.GetString(Localization.Keys.Launcher.ActorLimitConfigEnd));
-
-            LogHelper.Debug(LocalizationService.GetString(Localization.Keys.Launcher.DatabaseServiceStartBegin));
-            // 旧栈固定序列与能力族统一经组合根装配并启动（早段模块含 DB 三步与热更装载；晚段模块含监听与收尾）。
-            _composedRuntime = await ProcessCompositionRoot.ComposeAndStartAsync(this);
-            LogHelper.DebugConsole(LocalizationService.GetString(Localization.Keys.Launcher.DatabaseServiceStartEnd));
-
+            await _startupTask;
             exitMessage = await AppExitToken;
         }
-        catch (Exception e)
+        catch (Exception exception)
         {
-            LogHelper.Info(LocalizationService.GetString(Localization.Keys.Launcher.ServerExecutionException, e));
-            LogHelper.Fatal(e);
+            LogHelper.Fatal(exception);
+            throw;
         }
-
-        LogHelper.Info(LocalizationService.GetString(Localization.Keys.Launcher.ServerExitBegin));
-        await ShutdownAsync(exitMessage);
-        LogHelper.Info(LocalizationService.GetString(Localization.Keys.Launcher.ServerExitSuccess));
+        finally
+        {
+            await ShutdownAsync(exitMessage);
+        }
     }
 
     /// <summary>
-    /// Role 专属预备 hook：标准序列最前段（启动日志之后、ActorLimit 与一切装配之前）执行，默认空实现。
+    /// 幂等登记启动序屏障任务：首个调用者胜出，整条启动序（含启动日志到就绪屏障）作为并发停机的等待屏障。
     /// </summary>
-    /// <remarks>
-    /// The role-specific preparation hook at the very front of the standard sequence (after the
-    /// start log, before ActorLimit and any wiring); the default is a no-op. 只放纯 Role 专属的
-    /// 前置动作；进程级职责（如热更目录确保）不下放 hook，由对应组件自身兜底。
-    /// Only genuinely role-specific preparation belongs here; process-level concerns (such as
-    /// ensuring the hotfix directory) are not hooks — the owning component covers them itself.
-    /// </remarks>
-    /// <returns>表示 hook 操作的异步任务 / A task representing the hook operation</returns>
+    private Task RegisterStartupBarrierAsync()
+    {
+        lock (_lifecycleLock)
+        {
+            return _startupTask ??= RunStartupSequenceAsync();
+        }
+    }
+
+
+    /// <summary>
+    /// 启动主序直排：启动日志 → PrepareAsync → ActorLimit → 业务库 → 组件注册 → 热更装载 →
+    /// 能力组合 → 监听开放 → ServiceOnline 分发 → 启动结束日志 → 就绪屏障。
+    /// 能力运行时在序列内先存入 <c>_composedRuntime</c> 再继续，保证停机序在屏障任务收尾后能摘到已启动的运行时。
+    /// </summary>
+    private async Task RunStartupSequenceAsync()
+    {
+        LogHelper.Info(LocalizationService.GetString(Localization.Keys.Launcher.ServerStartBegin, Setting.ServerType));
+        await PrepareAsync();
+        if (!Enum.TryParse<ActorLimit.RuleType>(Setting.ActorLimitRule, true, out var actorLimitRule))
+        {
+            LogHelper.Error(LocalizationService.GetString(Localization.Keys.Core.ActorLimit.UnsupportedRuleType, Setting.ActorLimitRule));
+            actorLimitRule = ActorLimit.RuleType.None;
+        }
+
+        ActorLimit.Init(actorLimitRule);
+        await InitializeBusinessDatabaseAsync();
+        await RegisterComponentsAsync();
+        await LoadHotfixModuleAsync();
+        _composedRuntime = await ComposeCapabilityRuntimeAsync();
+        await StartNetworkListenersAsync();
+        await OnStartupCompletedAsync();
+        LogHelper.DebugConsole(LocalizationService.GetString(Localization.Keys.Launcher.EnterMainLoop));
+        LogHelper.Info(LocalizationService.GetString(Localization.Keys.Launcher.ServerStartEnd, Setting.ServerType));
+        MarkStartUpReady();
+    }
+
     protected virtual Task PrepareAsync()
     {
         return Task.CompletedTask;
     }
 
-    /// <summary>
-    /// 启动完成 hook（缺省 = 统一形态，全 Role 生效）：网络监听就绪后分发 <c>ServiceOnline</c> 事件
-    ///（唯一分发点——热更侧不分发）。
-    /// </summary>
-    /// <remarks>
-    /// The startup-completed hook (default = the unified shape, effective for every role): dispatches the
-    /// <c>ServiceOnline</c> event once the network listeners are up — the single dispatch point (the
-    /// hotfix side does not dispatch it).
-    /// </remarks>
-    /// <returns>表示 hook 操作的异步任务 / A task representing the hook operation</returns>
+    /// <summary>启动完成分发（ServiceOnline 事件；晚于监听开放、早于就绪屏障）。</summary>
     protected virtual Task OnStartupCompletedAsync()
     {
-        GameFrameX.Core.Events.GameEventDispatcher.ProcessDefault.Dispatch(0, new ServiceOnlineEventArgs(Setting.ServerType, Setting.ServerInstanceId, DateTime.UtcNow));
+        GameFrameX.Core.Events.GameEventDispatcher.ProcessDefault.Dispatch(0,
+            new ServiceOnlineEventArgs(Setting.ServerType, Setting.ServerInstanceId, DateTime.UtcNow));
         return Task.CompletedTask;
     }
 
-    /// <summary>
-    /// 停机幂等护栏标志位（0 = 未停机，1 = 已进入停机）。
-    /// </summary>
-    /// <remarks>
-    /// The idempotent stop guard flag (0 = running, 1 = stopping/stopped).
-    /// </remarks>
-    private int _stopped;
-
-    /// <summary>
-    /// 停止 Role：幂等护栏保证首个调用生效——停机所有权统一到 <c>CapabilityRuntime.StopAsync</c>：
-    /// admin-only 族运行时（如为本 Role 组合）先停，随后本 Role 组合产物停机（机制逆序驱动：
-    /// 晚段模块停用 = ServiceOffline + 网络停机与退出令牌置位 → 能力族逆序停用 → 早段模块停用）；
-    /// 启动未达监听段的失败路径补齐旧停机尾部（ServiceOffline + 基类停机流程）保持退出令牌语义。
-    /// </summary>
-    /// <remarks>
-    /// Stops the role behind an idempotent guard: the stop ownership unifies on
-    /// <c>CapabilityRuntime.StopAsync</c> — the admin-only family runtime (when composed by this role)
-    /// stops first, then this role's composed runtime (mechanism-driven reverse order: the late module's
-    /// deactivation = ServiceOffline plus the network shutdown and exit-token settlement → the capability
-    /// family's reverse teardown → the early module); on the startup-failure path (never reaching the
-    /// listener phase) the legacy stop tail is appended (ServiceOffline plus the base stop flow) to keep
-    /// the exit-token semantics. 双停机路径竞争是单进程多 Role 形态的固有现象
-    ///（<see cref="AppEnter"/> 逆序停机与 Role 自停并发进入），护栏把两条路径收敛为恰好一次。
-    /// The dual-path stop race is inherent to the single-process multi-role shape; the guard
-    /// collapses both paths into exactly one stop.
-    /// </remarks>
-    /// <param name="message">终止原因 / Termination reason</param>
-    /// <returns>表示异步停止操作的任务 / A task representing the asynchronous stop operation</returns>
-    public sealed override async Task StopAsync(string message = "")
+    public sealed override Task StopAsync(string message = "")
     {
-        if (Interlocked.Exchange(ref _stopped, 1) != 0)
+        lock (_lifecycleLock)
         {
-            return;
+            return _stopTask ??= StopCoreAsync(message);
         }
+    }
 
+    /// <summary>
+    /// 停机核心序（各步尽力执行，单步失败只收集不中断其余步骤）：admin 运行时 → 网络停机 →
+    /// ServiceOffline 分发 → 能力运行时 → 热更回存关库。
+    /// </summary>
+    private async Task StopCoreAsync(string message)
+    {
         _stopMessage = message;
-
-        // admin-only 族运行时（仅管理面）先停（等价旧序 admin-first）；族随组合运行时停机的形态不经过这里。
-        var adminOnlyFamilyRuntime = ProcessCompositionRoot.DetachAdminOnlyFamilyRuntime(Setting.ServerType);
-        if (adminOnlyFamilyRuntime != null)
+        if (_startupTask != null)
         {
-            await adminOnlyFamilyRuntime.StopAsync();
+            try
+            {
+                await _startupTask;
+            }
+            catch
+            {
+                // 启动异常由 StartAsync 传播，仍完成失败清理。
+            }
         }
 
+        var failures = new List<Exception>();
+        async Task AttemptAsync(Func<Task> action)
+        {
+            try
+            {
+                await action();
+            }
+            catch (Exception exception)
+            {
+                failures.Add(exception);
+            }
+        }
+
+        // 先停管理面与客户端监听，再逆序停能力，最终热更清理负责回存关库。
+        var adminRuntime = _compositionRoot.DetachAdminOnlyFamilyRuntime(Setting.ServerType);
+        if (adminRuntime != null)
+        {
+            await AttemptAsync(() => adminRuntime.StopAsync());
+        }
+
+        await AttemptAsync(() => StopNetworkAndMarkStoppedAsync(message));
+        await AttemptAsync(() => PublishServiceOfflineAsync(message));
         var runtime = _composedRuntime;
+        _composedRuntime = null;
         if (runtime != null)
         {
-            _composedRuntime = null;
-            await runtime.StopAsync();
+            await AttemptAsync(() => runtime.StopAsync());
         }
 
-        if (!_startupSequenceCompleted)
+        await AttemptAsync(() => StopRuntimeAsync());
+        if (failures.Count > 0)
         {
-            // 启动未达监听段（晚段模块从未激活，其停用序列不会执行）：补齐旧停机尾部——
-            // ServiceOffline 分发与基类停机流程（含退出令牌置位），与既有失败路径行为一致。
-            await OnStoppingAsync(message);
-            await base.StopAsync(message);
+            throw new AggregateException(failures);
         }
     }
 
-    /// <summary>
-    /// 停机钩子：护栏放行后回调恰好一次，缺省 = <c>ServiceOffline</c> 事件分发（唯一分发点——热更侧不分发）；
-    /// 统一形态下由晚段宿主模块的停用序列调用（先于网络停机）。
-    /// </summary>
-    /// <remarks>
-    /// The stopping hook invoked exactly once after the guard admits the first stop; the default
-    /// dispatches the <c>ServiceOffline</c> event — the single dispatch point (the hotfix side does not
-    /// dispatch it); in the unified shape it is invoked by the late host module's deactivation sequence
-    /// (before the network shutdown).
-    /// </remarks>
-    /// <param name="message">终止原因（首个 <see cref="StopAsync(string)"/> 调用透传）/ The termination reason passed through by the first stop call</param>
-    /// <returns>表示钩子操作的异步任务 / A task representing the hook operation</returns>
+    /// <summary>ServiceOffline 事件分发（停机序中晚于网络停机、早于能力停止）。</summary>
     protected virtual Task OnStoppingAsync(string message)
     {
-        GameFrameX.Core.Events.GameEventDispatcher.ProcessDefault.Dispatch(0, new ServiceOfflineEventArgs(Setting.ServerType, Setting.ServerInstanceId, "Stopped", DateTime.UtcNow));
+        GameFrameX.Core.Events.GameEventDispatcher.ProcessDefault.Dispatch(0,
+            new ServiceOfflineEventArgs(Setting.ServerType, Setting.ServerInstanceId, "Stopped", DateTime.UtcNow));
         return Task.CompletedTask;
     }
 
-    /// <summary>
-    /// 退出清理 hook（缺省 = 统一形态）：自停——护栏内的 <see cref="StopAsync(string)"/>，
-    /// 宿主逆序停机先到时本调用被护栏吸收，<c>ServiceOffline</c> 仍恰好一次。
-    /// Game 型覆写为「宿主停机（护栏内含统一运行时停机）→ 热更模块业务清理」两段编排。
-    /// </summary>
-    /// <remarks>
-    /// The exit-cleanup hook (default = the unified shape): self-stop through the guarded
-    /// <see cref="StopAsync(string)"/> — when the host's reverse-order stop wins the race, the guard
-    /// absorbs this call and <c>ServiceOffline</c> still fires exactly once. The Game shape overrides it
-    /// with the two-phase orchestration: the host stop (with the unified-runtime stop inside the guard)
-    /// then the hotfix module's business cleanup.
-    /// </remarks>
-    /// <param name="exitMessage">退出原因（可能为 null——启动失败路径未获得退出消息）/ The exit reason (may be null on the startup-failure path)</param>
-    /// <returns>表示 hook 操作的异步任务 / A task representing the hook operation</returns>
     protected virtual Task ShutdownAsync(string exitMessage)
     {
-        return StopAsync(exitMessage ?? "");
+        return StopAsync(exitMessage ?? string.Empty);
     }
 
     /// <summary>
-    /// 初始化应用程序：未注入配置时回落到 <see cref="CreateDefaultSetting"/> 的 Role 级缺省配置。
+    /// 初始化：缺省配置兜底 + 基类初始化 + 启动序屏障登记。
+    /// 屏障在此登记（早于退出处理器武装）：武装后任意时点到达的停机都等待启动序列收尾后统一清理，
+    /// 完整消除「停机对空状态提前完成、启动序列继续跑完」的窗口；启动序列随初始化开始执行。
     /// </summary>
     /// <remarks>
-    /// Initializes the application: falls back to the role-level defaults from
-    /// <see cref="CreateDefaultSetting"/> when no setting was injected (the launcher-options
-    /// copy and the config-file section both count as injected settings).
+    /// 兼容规避（GameFrameX 2.0.0-preview.1 竞态）：基类 <c>Init(serverType, setting, args)</c> 在
+    /// <c>GlobalSettings.SetCurrentSetting</c> 之前调用本虚方法，而本方法内 <c>RegisterStartupBarrierAsync</c>
+    /// 已同步发射启动序列——HTTP 路由注册读取 <see cref="GameFrameX.Utility.Setting.GlobalSettings.CurrentSetting"/>
+    /// 时可能仍为 null（RegisterHandlerRoute NRE）。此处先落全局配置再发射启动序，消除该窗口；
+    /// 框架包修复后（SetCurrentSetting 先于虚 Init）可移除本行。
     /// </remarks>
     protected override void Init()
     {
         Setting ??= CreateDefaultSetting();
+        GameFrameX.Utility.Setting.GlobalSettings.SetCurrentSetting(Setting);
         base.Init();
+        RegisterStartupBarrierAsync();
     }
 
-    /// <summary>
-    /// 创建该 Role 的缺省配置（类型/端口/数据库等因 Role 而异的全部缺省值）。
-    /// </summary>
-    /// <remarks>
-    /// Creates the role-level default settings (every per-role default: server type, port,
-    /// database wiring and debug switches). 具体 Role 只需实现本成员与
-    /// <see cref="StartUpTagAttribute"/> 声明。
-    /// Concrete roles implement only this member plus their
-    /// <see cref="StartUpTagAttribute"/> declaration.
-    /// </remarks>
-    /// <returns>该 Role 的缺省配置 / The role-level default settings</returns>
     protected abstract AppSetting CreateDefaultSetting();
 
-    /// <summary>
-    /// 获取当前 Role 的应用配置（宿主回调面）。
-    /// </summary>
-    AppSetting ILegacyRuntimeHostOwner.Setting
+    /// <summary>装载热更模块（晚于组件注册、早于能力组合；装载失败抛出并触发停机清理）。</summary>
+    protected virtual async Task LoadHotfixModuleAsync()
     {
-        get { return Setting; }
-    }
-
-    /// <summary>
-    /// 获取本次停机原因（宿主回调面；停机护栏内置位）。
-    /// </summary>
-    string ILegacyRuntimeHostOwner.CurrentStopMessage
-    {
-        get { return _stopMessage; }
-    }
-
-    /// <summary>
-    /// 装载热更模块（宿主回调面：经 <see cref="HotfixRuntime"/> 注入面；同路径幂等守卫在实例核内，
-    /// --AllInOne 多 Role 的重复装载短路返回）。
-    /// </summary>
-    /// <returns>表示装载操作的异步任务。</returns>
-    Task ILegacyRuntimeHostOwner.LoadHotfixModuleAsync()
-    {
-        return HotfixRuntime.ProcessDefault.LoadHotfixModuleAsync(Setting);
-    }
-
-    /// <summary>
-    /// 初始化控制库（宿主回调面：桥接虚方法钩子，Role 覆写继续生效）。
-    /// </summary>
-    /// <returns>表示异步操作的任务。</returns>
-    Task ILegacyRuntimeHostOwner.InitializeControlDatabaseAsync()
-    {
-        return InitializeControlDatabaseAsync();
-    }
-
-    /// <summary>
-    /// 激活发现层（宿主回调面：桥接虚方法钩子，Role 覆写继续生效）。
-    /// </summary>
-    /// <returns>表示异步操作的任务。</returns>
-    Task ILegacyRuntimeHostOwner.ActivateDiscoveryLayerAsync()
-    {
-        return ActivateDiscoveryLayerAsync();
-    }
-
-    /// <summary>
-    /// 初始化业务库（宿主回调面：桥接虚方法钩子，Role 覆写继续生效）。
-    /// </summary>
-    /// <returns>表示异步操作的任务。</returns>
-    Task ILegacyRuntimeHostOwner.InitializeBusinessDatabaseAsync()
-    {
-        return InitializeBusinessDatabaseAsync();
-    }
-
-    /// <summary>
-    /// 初始化控制库（宿主回调面：<c>Contains</c> 判重护栏 + <c>IsDefault = false</c> 显式声明；
-    /// 经 <see cref="GameFrameX.DataBase.GameDatabase"/> 注入面）。
-    /// 控制库先行于业务库（D-Single 缺省回落：与业务库共用同一实例连接串），
-    /// 经统一入口判重/命名；实现类型按 DbOptions.Provider 约定解析
-    ///（PG 路径下 DbOptions.Name 仅作注册名，数据库由连接串 Database 决定）。
-    /// </summary>
-    /// <returns>表示异步操作的任务。</returns>
-    protected virtual async Task InitializeControlDatabaseAsync()
-    {
-        var gameDatabase = GameFrameX.DataBase.GameDatabase.ProcessDefault;
-        // Contains 判重护栏：多 Role 进程（--AllInOne）下首个 Role 注册控制库，后续 Role 直接复用
-        if (!gameDatabase.Contains(GameFrameX.DataBase.GameDatabase.ControlDatabaseName))
+        if (!await HotfixRuntime.ProcessDefault.LoadHotfixModuleAsync(Setting))
         {
-            var controlDatabaseInitResult = await gameDatabase.InitAsync(new DbOptions { Provider = Setting.DatabaseProvider, ConnectionString = Setting.DataBaseUrl, Name = GameFrameX.DataBase.GameDatabase.ControlDatabaseName, IsDefault = false, IsUseTimeZone = Setting.IsUseTimeZone, });
-            if (controlDatabaseInitResult == false)
-            {
-                throw new InvalidOperationException(LocalizationService.GetString(Localization.Keys.Launcher.DatabaseServiceStartFailed));
-            }
+            throw new InvalidOperationException("Hotfix module initialization failed.");
         }
     }
 
-    /// <summary>
-    /// 控制库就绪后激活发现层——读侧 watcher + 写侧心跳（未配置广播端口时自动跳过）
-    /// 并以真实 case 2/3 转发器重装跨 Role 路由缝。幂等：多 Role 进程首个调用生效。
-    /// 再激活玩家路由层（建 player_route 索引 + 装 SyncTarget），Tier 1 fast-path 注入 SessionManager 适配器。
-    /// 控制库句柄解析下沉到发现层内部，收敛为激活参数对象。
-    /// Provider 装配经 DiscoveryRuntimeResolver 约定解析——按 DiscoveryActivationOptions.Provider
-    /// 反射定位并激活目标 Runtime，组合根零分支；激活入口为异步方法，本方法全程 await，
-    /// 带 SynchronizationContext 的宿主上启动线程不被装配期数据库 I/O 阻塞。
-    /// 路由胶水装配自 Runtime 拆至组合侧 DiscoveryRoutingWire（发现层 Runtime 不再引用消息胶水程序集），
-    /// 路由表经 ActiveDiscoveryRuntime.RouteTableProvider 槽位无分派回读。
-    /// </summary>
-    /// <remarks>
-    /// Activates the discovery layer once the control database is ready — the read-side watcher
-    /// plus the write-side heartbeat (skipped automatically when no broadcast port is configured)
-    /// and the cross-role routing seam re-wired with the real case 2/3 forwarders. Idempotent: in
-    /// a multi-role process the first call wins. It then activates the player-routing layer
-    /// (creates the player_route index and installs the sync target) and injects the Tier 1
-    /// fast-path adapter into the session manager. The provider dispatch lives in the
-    /// <c>DiscoveryRuntimeResolver</c> convention so this composition surface holds no provider
-    /// branch; the routing glue assembly lives in the composition-side <c>DiscoveryRoutingWire</c>,
-    /// its route table read back branch-free through the <c>ActiveDiscoveryRuntime.RouteTableProvider</c> slot.
-    /// </remarks>
-    protected virtual async Task ActivateDiscoveryLayerAsync()
+    /// <summary>注册应用层组件（业务库就绪后、热更装载前执行一次）。</summary>
+    protected virtual Task RegisterComponentsAsync()
     {
-        // 约定激活：Provider 元数据随 options 走，目标 Runtime 由 DiscoveryRuntimeResolver 反射定位（镜像 GameDb.Init 的 DbOptions.Provider）。
-        await DiscoveryRuntimeResolver.ActivateAsync(new DiscoveryActivationOptions
-        {
-            Provider = Setting.DatabaseProvider,
-            ConnectionName = GameFrameX.DataBase.GameDatabase.ControlDatabaseName,
-            HostedRoleNames = RoleSet.Current,
-            PlayerRouteFastPath = GameFrameX.Core.Session.PlayerSessionFastPathAdapter.Instance,
-        });
-
-        // 玩家路由 SyncTarget 与 Provider 无关（ResolverBootstrap 单例），激活后统一装配。
-        GameFrameX.Core.Session.PlayerSessionManager.Instance.PlayerRouteSyncTarget = GameFrameX.Discovery.Routing.PlayerRouteResolverBootstrap.SyncTarget;
-
-        // 本服发现层实例 Id 注入（与心跳自描述符同源）：PlayerSessionManager 的路由同步写真实实例 Id，
-        // 跨服推送按 player_route.InstanceId 实例直达。仅观察形态（未配置广播端口）为 null——路由同步跳过。
-        GameFrameX.Core.Session.PlayerSessionManager.Instance.LocalDiscoveryInstanceId = GameFrameX.Discovery.Routing.PlayerRouteResolverBootstrap.LocalInstanceId;
-        // 路由胶水装配自 Runtime 拆至组合侧 DiscoveryRoutingWire（发现层 Runtime 不再引用消息胶水程序集）；
-        // 路由表经公共槽位无分派回读，未激活时 null 触发 Initialize 的 ArgumentNullException fail-fast（既有语义）。
-        GameFrameX.Network.RemoteMessaging.Routing.DiscoveryRoutingWire.Initialize(RoleSet.Current, ActiveDiscoveryRuntime.RouteTableProvider);
+        return ComponentRegister.InitAsync(typeof(AppsHandler).Assembly);
     }
 
-    /// <summary>
-    /// 业务库 Init（宿主回调面；经 <see cref="GameFrameX.DataBase.GameDatabase"/> 注入面），实现类型按
-    /// DbOptions.Provider 约定解析；缺省 IsDefault = true——注册成功即声明式提名门面默认库，
-    /// 全部业务读写必须落在业务库（控制库已显式 IsDefault = false，先注册不会抢占门面）；失败抛
-    /// <see cref="InvalidOperationException"/>。同名判重护栏：多 Role 进程共享同名业务库时首个注册生效，
-    /// 与控制库 <c>Contains</c> 护卫同一多 Role 语义。
-    /// </summary>
-    /// <remarks>
-    /// Initializes the business database through the instance facade with the provider resolved by
-    /// convention; <c>IsDefault = true</c> by default means a successful registration declaratively
-    /// nominates the facade's default database, and a failure throws
-    /// <see cref="InvalidOperationException"/>. The same-name guard makes the first registration win
-    /// when roles of a multi-role process share one business database.
-    /// </remarks>
-    /// <returns>表示异步操作的任务 / A task representing the asynchronous operation</returns>
+    /// <summary>停止热更与数据库运行时（幂等缓存首次停止任务；停机序最后一步）。</summary>
+    private Task StopRuntimeAsync()
+    {
+        lock (_lifecycleLock)
+        {
+            return _runtimeStopTask ??= StopRuntimeCoreAsync();
+        }
+    }
+
+    /// <summary>热更与数据库最终清理：热更已装载时停热更；仅数据库打开时由全局定时器回存并关库。</summary>
+    protected virtual Task StopRuntimeCoreAsync()
+    {
+        if (HotfixRuntime.ProcessDefault.HotfixAssembly != null)
+        {
+            return HotfixRuntime.ProcessDefault.StopAsync(_stopMessage ?? string.Empty);
+        }
+
+        if (GameDatabase.ProcessDefault.Contains(Setting.DataBaseName))
+        {
+            // 数据库已打开而热更尚未装载时，仍由同一个最终回存/关库入口清理。
+            return GlobalTimer.StopAsync();
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <summary>初始化业务数据库（固定启动序第一步）。</summary>
     protected virtual async Task InitializeBusinessDatabaseAsync()
     {
-        var gameDatabase = GameFrameX.DataBase.GameDatabase.ProcessDefault;
+        var gameDatabase = GameDatabase.ProcessDefault;
         if (!gameDatabase.Contains(Setting.DataBaseName))
         {
-            var initResult = await gameDatabase.InitAsync(new DbOptions { Provider = Setting.DatabaseProvider, ConnectionString = Setting.DataBaseUrl, Name = Setting.DataBaseName, IsUseTimeZone = Setting.IsUseTimeZone, });
-            if (initResult == false)
+            var initialized = await gameDatabase.InitAsync(new DbOptions
+            {
+                Provider = Setting.DatabaseProvider,
+                ConnectionString = Setting.DataBaseUrl,
+                Name = Setting.DataBaseName,
+                IsUseTimeZone = Setting.IsUseTimeZone,
+            });
+            if (!initialized)
             {
                 throw new InvalidOperationException(LocalizationService.GetString(Localization.Keys.Launcher.DatabaseServiceStartFailed));
             }
         }
     }
 
-    /// <summary>
-    /// 启动网络监听（宿主回调面：晚段宿主模块激活序列调用；消息解码/编码/压缩与热更 HTTP 处理器桥接在此装配）。
-    /// </summary>
-    /// <returns>表示异步操作的任务。</returns>
-    Task ILegacyRuntimeHostOwner.StartNetworkListenersAsync()
+    /// <summary>开放网络监听（能力就绪后、ServiceOnline 分发前）。</summary>
+    protected virtual Task StartNetworkListenersAsync()
     {
-        var hotfixRuntime = HotfixRuntime.ProcessDefault;
-        return StartServerAsync<DefaultMessageDecoderHandler, DefaultMessageEncoderHandler>(new DefaultMessageCompressHandler(), new DefaultMessageDecompressHandler(), hotfixRuntime.GetListHttpHandler(), hotfixRuntime.GetHttpHandler);
+        var runtime = HotfixRuntime.ProcessDefault;
+        return StartServerAsync<DefaultMessageDecoderHandler, DefaultMessageEncoderHandler>(
+            new DefaultMessageCompressHandler(), new DefaultMessageDecompressHandler(),
+            runtime.GetListHttpHandler(), runtime.GetHttpHandler);
     }
 
     /// <summary>
-    /// 启动完成钩子回调（宿主回调面：晚段宿主模块激活序列调用，虚 hook 语义保留）。
+    /// 组合并启动能力运行时（族运行时或 admin-only 运行时；双闸全关时返回 null）。
+    /// 停机序负责停止已交付的运行时；组合失败时组合根自行回滚已启动部分。
     /// </summary>
-    /// <returns>表示钩子操作的异步任务。</returns>
-    Task ILegacyRuntimeHostOwner.OnStartupCompletedAsync()
+    protected virtual Task<Capability.Hosting.Core.CapabilityRuntime> ComposeCapabilityRuntimeAsync()
     {
-        return OnStartupCompletedAsync();
+        return _compositionRoot.ComposeAndStartAsync(Setting);
     }
 
-    /// <summary>
-    /// 放行启动就绪屏障并标记启动序列完成（宿主回调面：晚段宿主模块激活序列尾部调用）。
-    /// </summary>
-    void ILegacyRuntimeHostOwner.MarkStartUpReadyBarrier()
+    /// <summary>分发 ServiceOffline（幂等：首个停机路径分发一次，后续调用直接完成）。</summary>
+    private Task PublishServiceOfflineAsync(string message)
     {
-        _startupSequenceCompleted = true;
-        MarkStartUpReady();
-    }
+        if (Interlocked.Exchange(ref _offlinePublished, 1) != 0)
+        {
+            return Task.CompletedTask;
+        }
 
-    /// <summary>
-    /// 心跳切 Active（宿主回调面：晚段宿主模块激活序列最后一步；未激活发现层或无广播身份时无害 no-op）。
-    /// </summary>
-    /// <returns>表示异步操作的任务。</returns>
-    Task ILegacyRuntimeHostOwner.MarkDiscoveryActiveAsync()
-    {
-        return ActiveDiscoveryRuntime.MarkActiveAsync();
-    }
-
-    /// <summary>
-    /// 获取是否应发布 KCP 附加端点（宿主回调面）。
-    /// </summary>
-    bool ILegacyRuntimeHostOwner.ShouldPublishInnerKcpEndpoint
-    {
-        get { return Setting.IsEnableInnerKcp && IsInnerKcpListenerConfigured; }
-    }
-
-    /// <summary>
-    /// 发布 KCP 附加端点（宿主回调面：屏障前发布，Booting 实例不进路由视图）。
-    /// </summary>
-    void ILegacyRuntimeHostOwner.PublishInnerKcpAdvertiseEndpoint()
-    {
-        GameFrameX.Discovery.ActiveDiscoveryRuntime.PublishActiveAdvertiseEndpoints(Setting.ServerType, new[] { KeyValuePair.Create("kcp", Setting.InnerKcpPort) });
-    }
-
-    /// <summary>
-    /// 停机钩子回调（宿主回调面：晚段宿主模块停用序列调用，虚 hook 语义保留）。
-    /// </summary>
-    /// <param name="message">终止原因。</param>
-    /// <returns>表示钩子操作的异步任务。</returns>
-    Task ILegacyRuntimeHostOwner.OnStoppingAsync(string message)
-    {
         return OnStoppingAsync(message);
     }
 
-    /// <summary>
-    /// 基类停机流程（宿主回调面：晚段宿主模块停用序列收尾——停机日志 + 网络停机 + 运行时状态与退出令牌置位）。
-    /// </summary>
-    /// <param name="message">终止原因。</param>
-    /// <returns>表示异步操作的任务。</returns>
-    Task ILegacyRuntimeHostOwner.StopNetworkAndMarkStoppedAsync(string message)
+    /// <summary>停止网络监听并标记进程停止（停机序中先于 ServiceOffline 分发；幂等缓存首次停止任务）。</summary>
+    protected virtual Task StopNetworkAndMarkStoppedAsync(string message)
     {
-        return base.StopAsync(message);
+        lock (_lifecycleLock)
+        {
+            return _networkStopTask ??= base.StopAsync(message);
+        }
     }
 
-    /// <summary>
-    /// 消息处理器解析（统一形态，全 Role 生效）：接热更注册表按消息 ID 解析处理器（经 HotfixRuntime 注入面）。
-    /// </summary>
-    /// <remarks>
-    /// The resolution hook of the base package funnel (the unified shape, effective for every role):
-    /// bridges the hotfix message-handler registry. Messages without a registered handler return
-    /// <c>null</c> and hit the funnel's "handler not found" error log.
-    /// </remarks>
-    /// <param name="messageId">消息ID / The message identifier</param>
-    /// <returns>处理器实例；未注册时为 <c>null</c> / The handler instance, or <c>null</c> when unregistered</returns>
     protected override IMessageHandler ResolveMessageHandler(int messageId)
     {
         return HotfixRuntime.ProcessDefault.GetMessageHandler(messageId);

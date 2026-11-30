@@ -2,7 +2,8 @@ using GameFrameX.Apps.Player.Bag.Component;
 using GameFrameX.Apps.Player.Bag.Entity;
 using GameFrameX.Config;
 using GameFrameX.Config.Tables;
-using GameFrameX.Network.RemoteMessaging.Unified;
+using GameFrameX.Core.Session;
+
 
 namespace GameFrameX.Hotfix.Logic.Player.Bag;
 
@@ -67,10 +68,10 @@ public class BagComponentAgent : StateComponentAgent<BagComponent, BagState>
         }
 
 
-        var notifyResult = await UnifiedMessageSenderHolder.Sender.SendToPlayerAsync(
+        var notifyResult = await new LocalPlayerMessageSender(PlayerSessionManager.Instance).SendAsync(
             ActorId,
             notifyBagInfoChanged,
-            PlayerSendOptions.Notification());
+            CancellationToken.None);
         if (!notifyResult.IsSuccess)
         {
             throw new InvalidOperationException(
@@ -163,10 +164,10 @@ public class BagComponentAgent : StateComponentAgent<BagComponent, BagState>
                     [message.ItemId] = new NotifyBagItem() { Count = value.Count, ItemId = message.ItemId, Value = message.Count },
                 },
             };
-            var notifyResult = await UnifiedMessageSenderHolder.Sender.SendToPlayerAsync(
+            var notifyResult = await new LocalPlayerMessageSender(PlayerSessionManager.Instance).SendAsync(
                 ActorId,
                 notifyBagInfoChanged,
-                PlayerSendOptions.Notification());
+                CancellationToken.None);
             if (!notifyResult.IsSuccess)
             {
                 throw new InvalidOperationException(
